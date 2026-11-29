@@ -96,6 +96,7 @@ struct PIC18DevboardState {
     PIC16SimBridge *rf_bridge;
     FILE *rf_file;
     AD9834State *dds;
+    uint32_t dds_prev_ctrl;
     MCP4822State *dac;
 
     /*
@@ -209,11 +210,24 @@ static void G_GNUC_PRINTF(2, 3) devboard_rf_log(PIC18DevboardState *m,
     fputc('\n', m->rf_file);
 }
 
+static void devboard_dds_emit(PIC18DevboardState *m, uint32_t ftw)
+{
+    unsigned hz = (unsigned)ad9834_frequency_hz(m->dds);
+
+    if (m->rf_file) {
+        devboard_rf_log(m, "dds ftw=%07X hz=%u", ftw, hz);
+    }
+    if (m->rf_bridge) {
+        g_autofree char *str = g_strdup_printf("%07X", ftw);
+
+        pic16_sim_bridge_send_event(m->rf_bridge, "DDS", str);
+    }
+}
+
 static void devboard_dds_latch(void *opaque, uint32_t ftw, unsigned reg,
                                uint32_t control)
 {
     PIC18DevboardState *m = opaque;
-    unsigned hz;
 
     switch (reg) {
     case AD9834_REG_FREQ0:
@@ -222,22 +236,24 @@ static void devboard_dds_latch(void *opaque, uint32_t ftw, unsigned reg,
         if (reg != ((control & AD9834_CTRL_FSEL) ? 1 : 0)) {
             return;
         }
-        hz = (unsigned)ad9834_frequency_hz(m->dds);
-        if (m->rf_file) {
-            devboard_rf_log(m, "dds ftw=%07X hz=%u", ftw, hz);
-        }
-        if (m->rf_bridge) {
-            g_autofree char *str = g_strdup_printf("%07X", ftw);
-
-            pic16_sim_bridge_send_event(m->rf_bridge, "DDS", str);
-        }
+        devboard_dds_emit(m, ftw);
         break;
-    case AD9834_REG_CONTROL:
+    case AD9834_REG_CONTROL: {
+        bool fsel_changed = ((control ^ m->dds_prev_ctrl) & AD9834_CTRL_FSEL) != 0;
+        m->dds_prev_ctrl = control;
         if (m->rf_file) {
             devboard_rf_log(m, "ddsctl ctrl=%04X", control);
             fflush(m->rf_file);
         }
+        /*
+         * FREQ0/FREQ1 ping-ponging loads the inactive register first (ignored
+         * above) and then flips FSEL here to make it the live output.
+         */
+        if (fsel_changed && !(control & AD9834_CTRL_RESET)) {
+            devboard_dds_emit(m, ftw);
+        }
         break;
+    }
     default:
         break;
     }
