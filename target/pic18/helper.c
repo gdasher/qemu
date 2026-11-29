@@ -152,14 +152,26 @@ void pic18_cpu_do_interrupt(CPUState *cs)
      * state being left, advance the state machine and vector. Legacy vectors
      * only (MVECEN = 0): the handler polls the PIR flags to find the source.
      */
-    if (pic18_mvecen(env)) {
+    if (!env->classic_core && pic18_mvecen(env)) {
         qemu_log_mask(LOG_UNIMP, "pic18: MVECEN=1 (vectored interrupts) is "
                       "not implemented; using the legacy vectors\n");
     }
 
     helper_push_stack(env, ret);
 
-    if (env->intstat == PIC18_INTSTAT_MAIN) {
+    if (env->classic_core) {
+        /* Classic PIC18 clears GIE (or GIEL for low-priority) on ISR entry. */
+        bool ipen = (env->intcon0 & (1u << PIC18_INTCON0_IPEN)) != 0;
+        if (!ipen || vector == PIC18_HIGH_INT_VECTOR) {
+            save_context_main(env);
+            env->intcon0 &= ~(1u << PIC18_INTCON0_GIE);
+            env->intstat = PIC18_INTSTAT_HIGH;
+        } else {
+            save_context_low(env);
+            env->intcon0 &= ~(1u << PIC18_INTCON0_GIEL);
+            env->intstat = PIC18_INTSTAT_LOW;
+        }
+    } else if (env->intstat == PIC18_INTSTAT_MAIN) {
         save_context_main(env);
         env->intstat = vector == PIC18_HIGH_INT_VECTOR ? PIC18_INTSTAT_HIGH
                                                         : PIC18_INTSTAT_LOW;
@@ -176,6 +188,25 @@ void pic18_cpu_do_interrupt(CPUState *cs)
 
 uint32_t helper_retfie(CPUPIC18State *env, uint32_t s)
 {
+    if (env->classic_core) {
+        if (s) {
+            /* Classic RETFIE 1 restores fast shadow STATUS, WREG, BSR. */
+            cpu_set_status(env, env->shadow_status);
+            env->wreg = env->shadow_wreg;
+            env->bsr = env->shadow_bsr;
+        }
+        if (env->intstat == PIC18_INTSTAT_LOW) {
+            env->intcon0 |= (1u << PIC18_INTCON0_GIEL);
+        } else {
+            env->intcon0 |= (1u << PIC18_INTCON0_GIE);
+        }
+        env->intstat = PIC18_INTSTAT_MAIN;
+        if (env->intreq) {
+            cpu_interrupt(env_cpu(env), CPU_INTERRUPT_HARD);
+        }
+        return helper_pop_stack(env);
+    }
+
     /*
      * Return from interrupt: step the state machine back and, for RETFIE 1,
      * restore the context saved on the way in (DS40002147F 11.7). RETFIE 1
@@ -423,28 +454,31 @@ static void core_reg_write(CPUPIC18State *env, uint32_t addr, uint32_t value,
         cpu_set_status(env, value);
         break;
     case PIC18_REG_FSR2L:
-        env->fsr[2] = (env->fsr[2] & 0x3F00) | value;
+        env->fsr[2] = (env->fsr[2] & (env->classic_core ? 0x0F00 : 0x3F00)) | value;
         break;
     case PIC18_REG_FSR2H:
-        env->fsr[2] = (env->fsr[2] & 0x00FF) | ((value & 0x3F) << 8);
+        env->fsr[2] = (env->fsr[2] & 0x00FF)
+                    | ((value & (env->classic_core ? 0x0F : 0x3F)) << 8);
         break;
     case PIC18_REG_BSR:
-        env->bsr = value & 0x3F;
+        env->bsr = value & (env->classic_core ? 0x0F : 0x3F);
         break;
     case PIC18_REG_FSR1L:
-        env->fsr[1] = (env->fsr[1] & 0x3F00) | value;
+        env->fsr[1] = (env->fsr[1] & (env->classic_core ? 0x0F00 : 0x3F00)) | value;
         break;
     case PIC18_REG_FSR1H:
-        env->fsr[1] = (env->fsr[1] & 0x00FF) | ((value & 0x3F) << 8);
+        env->fsr[1] = (env->fsr[1] & 0x00FF)
+                    | ((value & (env->classic_core ? 0x0F : 0x3F)) << 8);
         break;
     case PIC18_REG_WREG:
         env->wreg = value;
         break;
     case PIC18_REG_FSR0L:
-        env->fsr[0] = (env->fsr[0] & 0x3F00) | value;
+        env->fsr[0] = (env->fsr[0] & (env->classic_core ? 0x0F00 : 0x3F00)) | value;
         break;
     case PIC18_REG_FSR0H:
-        env->fsr[0] = (env->fsr[0] & 0x00FF) | ((value & 0x3F) << 8);
+        env->fsr[0] = (env->fsr[0] & 0x00FF)
+                    | ((value & (env->classic_core ? 0x0F : 0x3F)) << 8);
         break;
     case PIC18_REG_PCON0:
         pcon0_write(env, value);
@@ -556,11 +590,13 @@ static void indirect_operand(uint32_t reg, int *n, int *mode)
  */
 static uint32_t indirect_addr(CPUPIC18State *env, int n, int mode)
 {
+    uint32_t mask = env->classic_core ? 0x0FFF : PIC18_FSR_MASK;
+
     switch (mode) {
     case PIC18_IND_PREINC:
-        return (env->fsr[n] + 1) & PIC18_FSR_MASK;
+        return (env->fsr[n] + 1) & mask;
     case PIC18_IND_PLUSW:
-        return (env->fsr[n] + (int8_t)env->wreg) & PIC18_FSR_MASK;
+        return (env->fsr[n] + (int8_t)env->wreg) & mask;
     default:
         return env->fsr[n];
     }
@@ -568,41 +604,57 @@ static uint32_t indirect_addr(CPUPIC18State *env, int n, int mode)
 
 static void indirect_update(CPUPIC18State *env, int n, int mode, uint32_t addr)
 {
+    uint32_t mask = env->classic_core ? 0x0FFF : PIC18_FSR_MASK;
+
     switch (mode) {
     case PIC18_IND_PREINC:
         env->fsr[n] = addr;
         break;
     case PIC18_IND_POSTINC:
-        env->fsr[n] = (env->fsr[n] + 1) & PIC18_FSR_MASK;
+        env->fsr[n] = (env->fsr[n] + 1) & mask;
         break;
     case PIC18_IND_POSTDEC:
-        env->fsr[n] = (env->fsr[n] - 1) & PIC18_FSR_MASK;
+        env->fsr[n] = (env->fsr[n] - 1) & mask;
         break;
     default:
         break;
     }
 }
 
+static uint32_t canonical_core_addr(const CPUPIC18State *env, uint32_t addr)
+{
+    if (!env->classic_core) {
+        return (addr >= PIC18_CORE_SFR_BASE && addr < PIC18_SFR_END) ? addr : 0;
+    }
+    if ((addr >= 0xFD8 && addr <= 0xFEF) || (addr >= 0xFF3 && addr <= 0xFFF)) {
+        return addr - 0xB00;
+    }
+    return 0;
+}
+
 static uint32_t data_read(CPUPIC18State *env, uint32_t addr, bool via_fsr,
                           uintptr_t ra)
 {
-    addr &= PIC18_DATA_MASK;
+    uint32_t canon;
 
-    if (addr >= PIC18_CORE_SFR_BASE && addr < PIC18_SFR_END) {
-        if (is_indirect_reg(addr)) {
+    addr &= env->classic_core ? 0x0FFF : PIC18_DATA_MASK;
+    canon = canonical_core_addr(env, addr);
+
+    if (canon) {
+        if (is_indirect_reg(canon)) {
             int n, mode;
             uint32_t target, value;
 
             if (via_fsr) {
                 return 0;
             }
-            indirect_operand(addr, &n, &mode);
+            indirect_operand(canon, &n, &mode);
             target = indirect_addr(env, n, mode);
             value = data_read(env, target, true, ra);
             indirect_update(env, n, mode, target);
             return value;
         }
-        return core_reg_read(env, addr, ra);
+        return core_reg_read(env, canon, ra);
     }
     return cpu_ldub_mmuidx_ra(env, addr, MMU_DATA_IDX, ra);
 }
@@ -610,23 +662,26 @@ static uint32_t data_read(CPUPIC18State *env, uint32_t addr, bool via_fsr,
 static void data_write(CPUPIC18State *env, uint32_t addr, uint32_t value,
                        bool via_fsr, uintptr_t ra)
 {
-    addr &= PIC18_DATA_MASK;
+    uint32_t canon;
 
-    if (addr >= PIC18_CORE_SFR_BASE && addr < PIC18_SFR_END) {
-        if (is_indirect_reg(addr)) {
+    addr &= env->classic_core ? 0x0FFF : PIC18_DATA_MASK;
+    canon = canonical_core_addr(env, addr);
+
+    if (canon) {
+        if (is_indirect_reg(canon)) {
             int n, mode;
             uint32_t target;
 
             if (via_fsr) {
                 return;
             }
-            indirect_operand(addr, &n, &mode);
+            indirect_operand(canon, &n, &mode);
             target = indirect_addr(env, n, mode);
             data_write(env, target, value, true, ra);
             indirect_update(env, n, mode, target);
             return;
         }
-        core_reg_write(env, addr, value, ra);
+        core_reg_write(env, canon, value, ra);
         return;
     }
     cpu_stb_mmuidx_ra(env, addr, value & 0xFF, MMU_DATA_IDX, ra);
@@ -691,10 +746,12 @@ static void stack_fault(CPUPIC18State *env)
 
 void helper_push_stack(CPUPIC18State *env, uint32_t value)
 {
-    if (env->stkptr >= PIC18_STACK_DEPTH) {
-        /* The 128th push: flag it, overwrite the top, leave the pointer. */
+    uint32_t depth = env->classic_core ? 31 : PIC18_STACK_DEPTH;
+
+    if (env->stkptr >= depth) {
+        /* Overflow: flag it, overwrite the top, leave the pointer. */
         env->stkovf = 1;
-        env->stkptr = PIC18_STACK_DEPTH;
+        env->stkptr = depth;
         stack_fault(env);
     } else {
         env->stkptr++;

@@ -270,6 +270,9 @@ typedef struct CPUArchState {
     uint32_t intreq;    /* asserted request lines, bit PIC18_IRQ_HIGH/LOW */
 
     uint32_t config[PIC18_NUM_CONFIG];
+
+    /* True for classic 12-bit-RAM PIC18/PIC18J cores (e.g. PIC18F27J53). */
+    bool classic_core;
 } CPUPIC18State;
 
 /**

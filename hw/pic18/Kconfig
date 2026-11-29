@@ -24,3 +24,17 @@ config PIC18_TEST
     bool
     default y
     depends on PIC18
+
+config PIC18F27J53
+    bool
+    default y
+    depends on PIC18
+    select SSI
+
+config PIC18_LUMINARIUM
+    bool
+    default y
+    depends on PIC18
+    select PIC18F27J53
+    select W25Q_FLASH
+    select LTR329

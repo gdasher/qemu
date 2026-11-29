@@ -58,6 +58,7 @@ typedef struct DisasContext {
      * than a chained jump, so a newly enabled request is taken at once.
      */
     bool need_exit;
+    bool is_classic;
 
     /*
      * FSR updates owed by the indirect operands of the current instruction.
@@ -219,15 +220,17 @@ static void gen_status_write(TCGv src)
 /* The effective address; the FSR itself is not touched here. */
 static void gen_indirect_addr(DisasContext *ctx, TCGv addr, int n, int mode)
 {
+    uint32_t mask = ctx->is_classic ? 0x0FFF : PIC18_FSR_MASK;
+
     switch (mode) {
     case PIC18_IND_PREINC:
         tcg_gen_addi_i32(addr, cpu_fsr[n], 1);
-        tcg_gen_andi_i32(addr, addr, PIC18_FSR_MASK);
+        tcg_gen_andi_i32(addr, addr, mask);
         break;
     case PIC18_IND_PLUSW:
         tcg_gen_sextract_i32(addr, cpu_wreg, 0, 8);
         tcg_gen_add_i32(addr, addr, cpu_fsr[n]);
-        tcg_gen_andi_i32(addr, addr, PIC18_FSR_MASK);
+        tcg_gen_andi_i32(addr, addr, mask);
         break;
     default:
         tcg_gen_mov_i32(addr, cpu_fsr[n]);
@@ -264,6 +267,7 @@ static void gen_pend_fsr(DisasContext *ctx, int n, int mode, TCGv addr)
 
 static void gen_flush_fsr(DisasContext *ctx)
 {
+    uint32_t mask = ctx->is_classic ? 0x0FFF : PIC18_FSR_MASK;
     int i;
 
     for (i = 0; i < ctx->npend; i++) {
@@ -275,11 +279,11 @@ static void gen_flush_fsr(DisasContext *ctx)
             break;
         case PIC18_IND_POSTINC:
             tcg_gen_addi_i32(cpu_fsr[n], cpu_fsr[n], 1);
-            tcg_gen_andi_i32(cpu_fsr[n], cpu_fsr[n], PIC18_FSR_MASK);
+            tcg_gen_andi_i32(cpu_fsr[n], cpu_fsr[n], mask);
             break;
         case PIC18_IND_POSTDEC:
             tcg_gen_subi_i32(cpu_fsr[n], cpu_fsr[n], 1);
-            tcg_gen_andi_i32(cpu_fsr[n], cpu_fsr[n], PIC18_FSR_MASK);
+            tcg_gen_andi_i32(cpu_fsr[n], cpu_fsr[n], mask);
             break;
         default:
             g_assert_not_reached();
@@ -309,14 +313,19 @@ static void gen_indirect_store(DisasContext *ctx, TCGv src, int n, int mode)
 }
 
 /*
- * Core registers, 0x4D6-0x4FF. These live in CPUPIC18State and are resolved
- * here when the address is known at translation time. The ones that are
- * awkward or rare (stack, PCON, INTCON1) go through a helper.
+ * Core registers: 0x4D6-0x4FF on Q43, or 0xFD8-0xFEF / 0xFF3-0xFFF on classic
+ * PIC18/PIC18J (mapped canonically by subtracting 0xB00; INTCON3/2/INTCON at
+ * 0xFF0-0xFF2 are left to the SoC MMIO).
  */
-
-static bool is_core_reg(uint32_t addr)
+static uint32_t core_reg_canonical(const DisasContext *ctx, uint32_t addr)
 {
-    return addr >= PIC18_CORE_SFR_BASE && addr < PIC18_SFR_END;
+    if (!ctx->is_classic) {
+        return (addr >= PIC18_CORE_SFR_BASE && addr < PIC18_SFR_END) ? addr : 0;
+    }
+    if ((addr >= 0xFD8 && addr <= 0xFEF) || (addr >= 0xFF3 && addr <= 0xFFF)) {
+        return addr - 0xB00;
+    }
+    return 0;
 }
 
 /* The FSR number and mode of an indirect operand address, or -1. */
@@ -441,16 +450,16 @@ static void gen_store_core(DisasContext *ctx, TCGv src, uint32_t addr)
         tcg_gen_deposit_i32(cpu_fsr[2], cpu_fsr[2], src, 0, 8);
         break;
     case PIC18_REG_FSR2H:
-        tcg_gen_deposit_i32(cpu_fsr[2], cpu_fsr[2], src, 8, 6);
+        tcg_gen_deposit_i32(cpu_fsr[2], cpu_fsr[2], src, 8, ctx->is_classic ? 4 : 6);
         break;
     case PIC18_REG_BSR:
-        tcg_gen_andi_i32(cpu_bsr, src, 0x3F);
+        tcg_gen_andi_i32(cpu_bsr, src, ctx->is_classic ? 0x0F : 0x3F);
         break;
     case PIC18_REG_FSR1L:
         tcg_gen_deposit_i32(cpu_fsr[1], cpu_fsr[1], src, 0, 8);
         break;
     case PIC18_REG_FSR1H:
-        tcg_gen_deposit_i32(cpu_fsr[1], cpu_fsr[1], src, 8, 6);
+        tcg_gen_deposit_i32(cpu_fsr[1], cpu_fsr[1], src, 8, ctx->is_classic ? 4 : 6);
         break;
     case PIC18_REG_WREG:
         tcg_gen_mov_i32(cpu_wreg, src);
@@ -459,7 +468,7 @@ static void gen_store_core(DisasContext *ctx, TCGv src, uint32_t addr)
         tcg_gen_deposit_i32(cpu_fsr[0], cpu_fsr[0], src, 0, 8);
         break;
     case PIC18_REG_FSR0H:
-        tcg_gen_deposit_i32(cpu_fsr[0], cpu_fsr[0], src, 8, 6);
+        tcg_gen_deposit_i32(cpu_fsr[0], cpu_fsr[0], src, 8, ctx->is_classic ? 4 : 6);
         break;
     case PIC18_REG_PRODL:
         tcg_gen_mov_i32(cpu_prodl, src);
@@ -510,8 +519,10 @@ static void gen_store_core(DisasContext *ctx, TCGv src, uint32_t addr)
  */
 static void gen_load_abs(DisasContext *ctx, TCGv dest, uint32_t addr)
 {
-    if (is_core_reg(addr)) {
-        gen_load_core(ctx, dest, addr);
+    uint32_t canon = core_reg_canonical(ctx, addr);
+
+    if (canon) {
+        gen_load_core(ctx, dest, canon);
     } else {
         tcg_gen_qemu_ld_tl(dest, tcg_constant_i32(addr), MMU_DATA_IDX, MO_UB);
     }
@@ -519,19 +530,19 @@ static void gen_load_abs(DisasContext *ctx, TCGv dest, uint32_t addr)
 
 static void gen_store_abs(DisasContext *ctx, TCGv src, uint32_t addr)
 {
-    if (is_core_reg(addr)) {
-        gen_store_core(ctx, src, addr);
+    uint32_t canon = core_reg_canonical(ctx, addr);
+
+    if (canon) {
+        gen_store_core(ctx, src, canon);
     } else {
         tcg_gen_qemu_st_tl(src, tcg_constant_i32(addr), MMU_DATA_IDX, MO_UB);
+        /* Classic INTCON (0xFF2) or RCON (0xFD0) may enable pending interrupts. */
+        if (ctx->is_classic && (addr == 0xFF2 || addr == 0xFD0)) {
+            ctx->need_exit = true;
+        }
     }
 }
 
-/*
- * Banked access (a = 1): the address is (BSR << 8) | f and is only known at
- * run time. It lands on a core register exactly when BSR is 4 and f is at
- * least 0xD6, so only those f need a run-time check; the rest go straight to
- * memory.
- */
 static TCGv gen_banked_addr(int f)
 {
     TCGv addr = tcg_temp_new_i32();
@@ -544,13 +555,14 @@ static TCGv gen_banked_addr(int f)
 static void gen_load_banked(DisasContext *ctx, TCGv dest, int f)
 {
     TCGv addr = gen_banked_addr(f);
+    int core_lo = ctx->is_classic ? 0xD8 : (PIC18_CORE_SFR_BASE & 0xFF);
+    int core_bank = ctx->is_classic ? 0x0F : (PIC18_CORE_SFR_BASE >> 8);
 
-    if (f >= (PIC18_CORE_SFR_BASE & 0xFF)) {
+    if (f >= core_lo) {
         TCGLabel *core = gen_new_label();
         TCGLabel *done = gen_new_label();
 
-        tcg_gen_brcondi_i32(TCG_COND_EQ, cpu_bsr, PIC18_CORE_SFR_BASE >> 8,
-                            core);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, cpu_bsr, core_bank, core);
         tcg_gen_qemu_ld_tl(dest, addr, MMU_DATA_IDX, MO_UB);
         tcg_gen_br(done);
         gen_set_label(core);
@@ -565,13 +577,14 @@ static void gen_load_banked(DisasContext *ctx, TCGv dest, int f)
 static void gen_store_banked(DisasContext *ctx, TCGv src, int f)
 {
     TCGv addr = gen_banked_addr(f);
+    int core_lo = ctx->is_classic ? 0xD8 : (PIC18_CORE_SFR_BASE & 0xFF);
+    int core_bank = ctx->is_classic ? 0x0F : (PIC18_CORE_SFR_BASE >> 8);
 
-    if (f >= (PIC18_CORE_SFR_BASE & 0xFF)) {
+    if (f >= core_lo) {
         TCGLabel *core = gen_new_label();
         TCGLabel *done = gen_new_label();
 
-        tcg_gen_brcondi_i32(TCG_COND_EQ, cpu_bsr, PIC18_CORE_SFR_BASE >> 8,
-                            core);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, cpu_bsr, core_bank, core);
         tcg_gen_qemu_st_tl(src, addr, MMU_DATA_IDX, MO_UB);
         tcg_gen_br(done);
         gen_set_label(core);
@@ -587,8 +600,11 @@ static void gen_store_banked(DisasContext *ctx, TCGv src, int f)
  * File register access with the a bit. a = 0 is the access bank, whose
  * address is a constant; a = 1 is banked through BSR.
  */
-static uint32_t access_bank_addr(int f)
+static uint32_t access_bank_addr(const DisasContext *ctx, int f)
 {
+    if (ctx->is_classic) {
+        return (f < PIC18_ACCESS_SPLIT) ? (uint32_t)f : (0xF00u + (uint32_t)f);
+    }
     if (f < PIC18_ACCESS_SPLIT) {
         return PIC18_ACCESS_RAM_BASE + f;
     }
@@ -600,7 +616,7 @@ static void gen_load_f(DisasContext *ctx, TCGv dest, int f, int a)
     if (a) {
         gen_load_banked(ctx, dest, f);
     } else {
-        gen_load_abs(ctx, dest, access_bank_addr(f));
+        gen_load_abs(ctx, dest, access_bank_addr(ctx, f));
     }
 }
 
@@ -609,7 +625,7 @@ static void gen_store_f(DisasContext *ctx, TCGv src, int f, int a)
     if (a) {
         gen_store_banked(ctx, src, f);
     } else {
-        gen_store_abs(ctx, src, access_bank_addr(f));
+        gen_store_abs(ctx, src, access_bank_addr(ctx, f));
     }
 }
 
@@ -1309,14 +1325,16 @@ static bool trans_SLEEP(DisasContext *ctx, arg_SLEEP *a)
 static bool trans_ADDFSR(DisasContext *ctx, arg_ADDFSR *a)
 {
     tcg_gen_addi_i32(cpu_fsr[a->fn], cpu_fsr[a->fn], a->k);
-    tcg_gen_andi_i32(cpu_fsr[a->fn], cpu_fsr[a->fn], PIC18_FSR_MASK);
+    tcg_gen_andi_i32(cpu_fsr[a->fn], cpu_fsr[a->fn],
+                     ctx->is_classic ? 0x0FFF : PIC18_FSR_MASK);
     return true;
 }
 
 static bool trans_SUBFSR(DisasContext *ctx, arg_SUBFSR *a)
 {
     tcg_gen_subi_i32(cpu_fsr[a->fn], cpu_fsr[a->fn], a->k);
-    tcg_gen_andi_i32(cpu_fsr[a->fn], cpu_fsr[a->fn], PIC18_FSR_MASK);
+    tcg_gen_andi_i32(cpu_fsr[a->fn], cpu_fsr[a->fn],
+                     ctx->is_classic ? 0x0FFF : PIC18_FSR_MASK);
     return true;
 }
 
@@ -1348,14 +1366,18 @@ static bool trans_LFSR(DisasContext *ctx, arg_LFSR *a)
     if (a->fn > 2) {
         return false;
     }
-    k = (a->k << 10) | (next_word(ctx) & 0x3FF);
+    if (ctx->is_classic) {
+        k = (a->k << 8) | (next_word(ctx) & 0xFF);
+    } else {
+        k = (a->k << 10) | (next_word(ctx) & 0x3FF);
+    }
     tcg_gen_movi_i32(cpu_fsr[a->fn], k);
     return true;
 }
 
 static bool trans_MOVLB(DisasContext *ctx, arg_MOVLB *a)
 {
-    tcg_gen_movi_i32(cpu_bsr, a->k);
+    tcg_gen_movi_i32(cpu_bsr, a->k & (ctx->is_classic ? 0x0F : 0x3F));
     return true;
 }
 
@@ -1433,6 +1455,7 @@ static void pic18_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->env = cpu_env(cs);
     ctx->npc = ctx->base.pc_first;
     ctx->need_exit = false;
+    ctx->is_classic = (ctx->base.tb->flags & 1u) != 0;
     ctx->npend = 0;
 }
 

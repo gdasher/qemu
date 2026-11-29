@@ -37,3 +37,10 @@ config FM_LINK
 
 config VCD_TRACE
     bool
+
+config W25Q_FLASH
+    bool
+    select SSI
+
+config LTR329
+    bool

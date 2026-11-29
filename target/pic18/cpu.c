@@ -47,7 +47,7 @@ static TCGTBCPUState pic18_get_tb_cpu_state(CPUState *cs)
 {
     CPUPIC18State *env = cpu_env(cs);
 
-    return (TCGTBCPUState){ .pc = env->pc, .flags = 0 };
+    return (TCGTBCPUState){ .pc = env->pc, .flags = env->classic_core ? 1u : 0u };
 }
 
 static void pic18_cpu_synchronize_from_tb(CPUState *cs,
@@ -80,7 +80,7 @@ static void pic18_cpu_reset_hold(Object *obj, ResetType type)
     env->bsr = 0;
     env->pclath = 0;
     env->pclatu = 0;
-    env->intcon0 = PIC18_INTCON0_RESET;
+    env->intcon0 = env->classic_core ? 0 : PIC18_INTCON0_RESET;
     env->intstat = PIC18_INTSTAT_MAIN;
     env->cpudoze = 0;
     env->fsr[0] = 0;
@@ -320,6 +320,12 @@ static void pic18_pic18q43_initfn(Object *obj)
 {
 }
 
+static void pic18_pic18j_initfn(Object *obj)
+{
+    PIC18CPU *cpu = PIC18_CPU(obj);
+    cpu->env.classic_core = true;
+}
+
 #define DEFINE_PIC18_CPU_TYPE(model, initfn) \
     { \
         .parent = TYPE_PIC18_CPU, \
@@ -339,6 +345,7 @@ static const TypeInfo pic18_cpu_type_info[] = {
         .abstract = true,
     },
     DEFINE_PIC18_CPU_TYPE("pic18q43", pic18_pic18q43_initfn),
+    DEFINE_PIC18_CPU_TYPE("pic18j",   pic18_pic18j_initfn),
 };
 
 DEFINE_TYPES(pic18_cpu_type_info)
