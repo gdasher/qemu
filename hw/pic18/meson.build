@@ -13,7 +13,9 @@ pic18_ss.add(when: 'CONFIG_PIC18_DEVBOARD', if_true: files(
   '../pic16/pic16_sim_bridge.c'))
 
 pic18_ss.add(when: 'CONFIG_PIC18_TEST', if_true: files('pic18_test.c'))
-pic18_ss.add(when: 'CONFIG_PIC18F27J53', if_true: files('pic18j53_soc.c'))
+pic18_ss.add(when: 'CONFIG_PIC18F27J53', if_true: files(
+  'pic18j53_soc.c',
+  'pic18_usbip.c'))
 pic18_ss.add(when: 'CONFIG_PIC18_LUMINARIUM', if_true: files('pic18_luminarium.c'))
 
 hw_arch += {'pic18': pic18_ss}

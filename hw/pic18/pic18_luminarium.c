@@ -5,15 +5,17 @@
  *   - W25Q128JV SPI NOR Flash on MSSP2 (SPI2), /CS on RA5
  *   - LTR-329ALS-01 ambient light sensor on MSSP1 (I2C1, 7-bit addr 0x29)
  *   - Switched 2:1 Li-ion battery divider (enable RA1 -> ADC channel AN0)
- *   - USB 5V VBUS sense on RB0 / INT0
+ *   - USB 5V VBUS sense on RB0 / INT0 (optional `-M luminarium,vbus=on`)
  *   - Status LED on RA2
- *   - Line-oriented USB + environment control channel on -serial 0
+ *   - Line-oriented environment control channel on -serial 0
+ *   - Standard USB/IP v1.1.1 server on -serial 1
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
@@ -22,6 +24,7 @@
 #include "chardev/char-fe.h"
 #include "system/system.h"
 #include "pic18j53_soc.h"
+#include "pic18_usbip.h"
 #include "hw/chips/w25q_flash.h"
 #include "hw/chips/ltr329.h"
 #include "boot.h"
@@ -39,11 +42,15 @@ struct LuminariumMachineState {
 
     /* Simulated Li-ion battery voltage (mV), gated by RA1 (VBAT_MEAS_EN) */
     uint32_t         vbat_mv;
+    bool             initial_vbus;
 
-    /* Control / USB Host chardev on -serial 0 */
+    /* Environment control chardev on -serial 0 */
     CharFrontend     ctrl_chr;
     char             rx_line[512];
     size_t           rx_len;
+
+    /* Native USB/IP v1.1.1 server on -serial 1 */
+    Pic18UsbIpState  usbip;
 };
 
 /* =========================================================================
@@ -76,31 +83,8 @@ static uint16_t luminarium_adc_read(void *opaque, uint8_t channel)
 }
 
 /* =========================================================================
- * Hex & Control Protocol Helpers (-serial 0)
+ * Environment Control Protocol Helpers (-serial 0)
  * ========================================================================= */
-static int hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static int parse_hex(const char *s, uint8_t *out, size_t max_len)
-{
-    size_t n = 0;
-    while (s[0] && s[1] && n < max_len) {
-        int hi = hex_nibble(s[0]);
-        int lo = hex_nibble(s[1]);
-        if (hi < 0 || lo < 0) {
-            return -1;
-        }
-        out[n++] = (uint8_t)((hi << 4) | lo);
-        s += 2;
-    }
-    return (int)n;
-}
-
 static void G_GNUC_PRINTF(2, 3) ctrl_reply(LuminariumMachineState *m, const char *fmt, ...)
 {
     char buf[512];
@@ -158,56 +142,6 @@ static void handle_ctrl_line(LuminariumMachineState *m, char *line)
             char ts[32];
             pic18j53_soc_rtcc_format(&m->soc, ts, sizeof(ts));
             ctrl_reply(m, "OK %s\n", ts);
-        } else {
-            ctrl_reply(m, "ERR\n");
-        }
-    } else if (strcmp(line, "USB_RESET") == 0) {
-        pic18j53_usb_bus_reset(&m->soc);
-        ctrl_reply(m, "OK\n");
-    } else if (strncmp(line, "USB_SETUP ", 10) == 0) {
-        uint8_t pkt[8];
-        if (parse_hex(line + 10, pkt, 8) == 8) {
-            int r = pic18j53_usb_setup(&m->soc, pkt);
-            ctrl_reply(m, "%s\n",
-                       r == PIC18J53_USB_OK ? "OK" :
-                       (r == PIC18J53_USB_STALL ? "STALL" : "NAK"));
-        } else {
-            ctrl_reply(m, "ERR\n");
-        }
-    } else if (strncmp(line, "USB_IN ", 7) == 0) {
-        unsigned ep = 0;
-        if (sscanf(line + 7, "%u", &ep) == 1 && ep < 16) {
-            uint8_t data[64];
-            uint8_t dlen = 0;
-            int r = pic18j53_usb_host_in(&m->soc, (uint8_t)ep, data, &dlen);
-            if (r == PIC18J53_USB_OK) {
-                char hex[130];
-                for (uint8_t i = 0; i < dlen; i++) {
-                    snprintf(&hex[i * 2], 3, "%02X", data[i]);
-                }
-                hex[dlen * 2] = '\0';
-                ctrl_reply(m, "DATA %s\n", hex);
-            } else {
-                ctrl_reply(m, "%s\n", r == PIC18J53_USB_STALL ? "STALL" : "NAK");
-            }
-        } else {
-            ctrl_reply(m, "ERR\n");
-        }
-    } else if (strncmp(line, "USB_OUT ", 8) == 0) {
-        unsigned ep = 0;
-        char hex[200] = "";
-        int fields = sscanf(line + 8, "%u %199s", &ep, hex);
-        if (fields >= 1 && ep < 16) {
-            uint8_t data[64];
-            int dlen = (fields == 2) ? parse_hex(hex, data, 64) : 0;
-            if (dlen < 0) {
-                ctrl_reply(m, "ERR\n");
-            } else {
-                int r = pic18j53_usb_host_out(&m->soc, (uint8_t)ep, data, (uint8_t)dlen);
-                ctrl_reply(m, "%s\n",
-                           r == PIC18J53_USB_OK ? "OK" :
-                           (r == PIC18J53_USB_STALL ? "STALL" : "NAK"));
-            }
         } else {
             ctrl_reply(m, "ERR\n");
         }
@@ -291,12 +225,19 @@ static void luminarium_init(MachineState *machine)
     pic18j53_soc_set_adc(&m->soc, luminarium_adc_read, m);
     pic18j53_soc_set_pin_cb(&m->soc, luminarium_pin_change, m);
 
-    /* Wire -serial 0 to host USB / environment control protocol */
+    /* Wire -serial 0 to environment control protocol */
     Chardev *chr = serial_hd(0);
     if (chr) {
         qemu_chr_fe_init(&m->ctrl_chr, chr, &error_abort);
         qemu_chr_fe_set_handlers(&m->ctrl_chr, ctrl_can_read, ctrl_read,
                                  NULL, NULL, m, NULL, true);
+    }
+
+    /* Wire -serial 1 to standard USB/IP v1.1.1 server */
+    pic18_usbip_init(&m->usbip, &m->soc, serial_hd(1));
+
+    if (m->initial_vbus) {
+        pic18j53_soc_set_pin(&m->soc, 1, 0, true); /* RB0/INT0 = VBUS HIGH */
     }
 
     if (machine->firmware) {
@@ -306,6 +247,16 @@ static void luminarium_init(MachineState *machine)
     }
 }
 
+static bool luminarium_get_vbus(Object *obj, Error **errp)
+{
+    return LUMINARIUM_MACHINE(obj)->initial_vbus;
+}
+
+static void luminarium_set_vbus(Object *obj, bool value, Error **errp)
+{
+    LUMINARIUM_MACHINE(obj)->initial_vbus = value;
+}
+
 static void luminarium_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -313,6 +264,10 @@ static void luminarium_class_init(ObjectClass *oc, const void *data)
     mc->desc = "Luminarium ambient light logger (PIC18F27J53 + W25Q128JV + LTR-329ALS-01)";
     mc->init = luminarium_init;
     mc->default_cpu_type = PIC18_CPU_TYPE_NAME("pic18j");
+
+    object_class_property_add_bool(oc, "vbus", luminarium_get_vbus, luminarium_set_vbus);
+    object_class_property_set_description(oc, "vbus",
+        "Start with USB VBUS present (RB0/INT0 HIGH)");
 }
 
 static const TypeInfo luminarium_machine_info = {

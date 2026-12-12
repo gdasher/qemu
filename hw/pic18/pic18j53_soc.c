@@ -266,12 +266,18 @@ static void usb_push_ustat(PIC18J53SocState *s, uint8_t ustat_val)
     s->uir |= UIR_TRNIF;
 }
 
+bool pic18j53_usb_is_enabled(const PIC18J53SocState *s)
+{
+    return (s->ucon & UCON_USBEN) != 0;
+}
+
 void pic18j53_usb_bus_reset(PIC18J53SocState *s)
 {
     if (!(s->ucon & UCON_USBEN)) {
         return;
     }
     s->uaddr = 0;
+    s->ucon &= ~UCON_PKTDIS;
     s->ustat_head = 0;
     s->ustat_count = 0;
     s->uir &= ~UIR_TRNIF;
@@ -281,6 +287,9 @@ void pic18j53_usb_bus_reset(PIC18J53SocState *s)
 int pic18j53_usb_setup(PIC18J53SocState *s, const uint8_t pkt[8])
 {
     if (!(s->ucon & UCON_USBEN) || !s->ram_ptr) {
+        return PIC18J53_USB_NAK;
+    }
+    if ((s->uir & UIR_URSTIF) || (s->ucon & UCON_PKTDIS)) {
         return PIC18J53_USB_NAK;
     }
     /* EP0 OUT BD is at 0x0D00 */
@@ -304,6 +313,9 @@ int pic18j53_usb_setup(PIC18J53SocState *s, const uint8_t pkt[8])
 int pic18j53_usb_host_in(PIC18J53SocState *s, uint8_t ep, uint8_t *out, uint8_t *len)
 {
     if (!(s->ucon & UCON_USBEN) || !s->ram_ptr || ep > 15) {
+        return PIC18J53_USB_NAK;
+    }
+    if ((s->uir & UIR_URSTIF) || (ep == 0 && (s->ucon & UCON_PKTDIS))) {
         return PIC18J53_USB_NAK;
     }
     if (s->uep[ep] & 0x01u) { /* EPSTALL */
@@ -337,6 +349,9 @@ int pic18j53_usb_host_in(PIC18J53SocState *s, uint8_t ep, uint8_t *out, uint8_t 
 int pic18j53_usb_host_out(PIC18J53SocState *s, uint8_t ep, const uint8_t *data, uint8_t len)
 {
     if (!(s->ucon & UCON_USBEN) || !s->ram_ptr || ep > 15) {
+        return PIC18J53_USB_NAK;
+    }
+    if ((s->uir & UIR_URSTIF) || (ep == 0 && (s->ucon & UCON_PKTDIS))) {
         return PIC18J53_USB_NAK;
     }
     if (s->uep[ep] & 0x01u) {
@@ -788,15 +803,23 @@ static void pic18j53_sfr_write(void *opaque, hwaddr offset, uint64_t val64,
         break;
 
     /* USB SIE */
-    case REG_UCON:
+    case REG_UCON: {
+        uint8_t prev = s->ucon;
         s->ucon = val & ~UCON_SE0;
+        if (s->usb_notify_fn &&
+            (((prev ^ s->ucon) & UCON_USBEN) ||
+             ((prev & UCON_PKTDIS) && !(s->ucon & UCON_PKTDIS)))) {
+            s->usb_notify_fn(s->usb_notify_opaque);
+        }
         break;
+    }
     case REG_UCFG:  s->ucfg = val; break;
     case REG_UIE:   s->uie  = val; break;
     case REG_UEIR:  s->ueir &= val; break;
     case REG_UEIE:  s->ueie = val; break;
     case REG_UADDR: s->uaddr = val & 0x7Fu; break;
-    case REG_UIR:
+    case REG_UIR: {
+        uint8_t prev = s->uir;
         /* Clearing TRNIF pops the 4-deep USTAT FIFO */
         if ((s->uir & UIR_TRNIF) && !(val & UIR_TRNIF)) {
             if (s->ustat_count > 0) {
@@ -808,7 +831,13 @@ static void pic18j53_sfr_write(void *opaque, hwaddr offset, uint64_t val64,
         if (s->ustat_count > 0) {
             s->uir |= UIR_TRNIF;
         }
+        if (s->usb_notify_fn &&
+            (((prev & UIR_URSTIF) && !(s->uir & UIR_URSTIF)) ||
+             ((prev & UIR_TRNIF) && !(val & UIR_TRNIF)))) {
+            s->usb_notify_fn(s->usb_notify_opaque);
+        }
         break;
+    }
     case REG_UEP0 ... REG_UEP15:
         s->uep[addr - REG_UEP0] = val;
         break;
@@ -824,6 +853,34 @@ static void pic18j53_sfr_write(void *opaque, hwaddr offset, uint64_t val64,
         break;
     }
 }
+
+static uint64_t pic18j53_bdt_read(void *opaque, hwaddr offset, unsigned size)
+{
+    PIC18J53SocState *s = opaque;
+    return s->ram_ptr[BD_BASE_ADDR + offset];
+}
+
+static void pic18j53_bdt_write(void *opaque, hwaddr offset, uint64_t val64,
+                               unsigned size)
+{
+    PIC18J53SocState *s = opaque;
+    uint8_t val = (uint8_t)(val64 & 0xFFu);
+
+    s->ram_ptr[BD_BASE_ADDR + offset] = val;
+    /* Notify USB host transport immediately when firmware hands a BD to the SIE */
+    if ((s->ucon & UCON_USBEN) && (offset & 3u) == 0 &&
+        (val & BD_UOWN) && s->usb_notify_fn) {
+        s->usb_notify_fn(s->usb_notify_opaque);
+    }
+}
+
+static const MemoryRegionOps pic18j53_bdt_ops = {
+    .read = pic18j53_bdt_read,
+    .write = pic18j53_bdt_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 1,
+};
 
 static const MemoryRegionOps pic18j53_sfr_ops = {
     .read = pic18j53_sfr_read,
@@ -856,6 +913,12 @@ void pic18j53_soc_set_pin_cb(PIC18J53SocState *s, PIC18J53PinChangeFn fn, void *
 {
     s->pin_change_fn = fn;
     s->pin_change_opaque = opaque;
+}
+
+void pic18j53_soc_set_usb_notify(PIC18J53SocState *s, PIC18J53UsbNotifyFn fn, void *opaque)
+{
+    s->usb_notify_fn = fn;
+    s->usb_notify_opaque = opaque;
 }
 
 /* =========================================================================
@@ -930,6 +993,12 @@ static void pic18j53_soc_realize(DeviceState *dev, Error **errp)
                            PIC18J53_RAM_SIZE, &error_abort);
     s->ram_ptr = memory_region_get_ram_ptr(&s->ram);
     memory_region_add_subregion(sysmem, OFFSET_DATA, &s->ram);
+
+    /* Event-driven USB BDT overlay (0x0D00..0x0D7F: EP0..EP15 OUT/IN BDs) */
+    memory_region_init_io(&s->bdt, OBJECT(dev), &pic18j53_bdt_ops, s,
+                          "pic18j53.bdt", 128);
+    memory_region_add_subregion_overlap(sysmem, OFFSET_DATA + BD_BASE_ADDR,
+                                        &s->bdt, 1);
 
     /* SFRs (0xEB0..0xFFF) */
     memory_region_init_io(&s->sfr, OBJECT(dev), &pic18j53_sfr_ops, s,
