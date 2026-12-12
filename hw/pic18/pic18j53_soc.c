@@ -282,6 +282,14 @@ void pic18j53_usb_bus_reset(PIC18J53SocState *s)
     s->ustat_count = 0;
     s->uir &= ~UIR_TRNIF;
     s->uir |= UIR_URSTIF;
+    /* Disarm all endpoints/BDs on USB bus reset until firmware's URSTIF
+     * handler finishes re-initializing UEP0 and re-arms BD_EP0_OUT. */
+    memset(s->uep, 0, sizeof(s->uep));
+    if (s->ram_ptr) {
+        for (unsigned i = 0; i < 32; i++) {
+            s->ram_ptr[BD_BASE_ADDR + i * 4u] &= ~BD_UOWN;
+        }
+    }
 }
 
 int pic18j53_usb_setup(PIC18J53SocState *s, const uint8_t pkt[8])
@@ -289,7 +297,7 @@ int pic18j53_usb_setup(PIC18J53SocState *s, const uint8_t pkt[8])
     if (!(s->ucon & UCON_USBEN) || !s->ram_ptr) {
         return PIC18J53_USB_NAK;
     }
-    if ((s->uir & UIR_URSTIF) || (s->ucon & UCON_PKTDIS)) {
+    if ((s->uir & UIR_URSTIF) || (s->ucon & UCON_PKTDIS) || !(s->uep[0] & 0x04u)) {
         return PIC18J53_USB_NAK;
     }
     /* EP0 OUT BD is at 0x0D00 */
