@@ -43,6 +43,7 @@ struct LuminariumMachineState {
     /* Simulated Li-ion battery voltage (mV), gated by RA1 (VBAT_MEAS_EN) */
     uint32_t         vbat_mv;
     bool             initial_vbus;
+    bool             vbus_plugged;
 
     /* Environment control chardev on -serial 0 */
     CharFrontend     ctrl_chr;
@@ -66,6 +67,32 @@ static void luminarium_pin_change(void *opaque, uint8_t port, uint8_t pin, bool 
     }
 }
 
+static uint32_t luminarium_vbus_mv(const LuminariumMachineState *m)
+{
+    if (m->vbus_plugged) {
+        return 5000u; /* Nominal 5.0V USB VBUS */
+    }
+    /* Model Rev 1 PCB U5 (USBLC6-2SC6) upper steering diode back-feed:
+     * when USB cable is unplugged while UCON.USBEN=1 & UCFG.UPUEN=1, the
+     * internal 1.5k D+ pull-up to 3.3V holds VBUS_5V at ~2.74V (~1.64V on RB0). */
+    if (pic18j53_usb_pullup_enabled(&m->soc)) {
+        return 2740u;
+    }
+    return 0u;
+}
+
+static void luminarium_update_vbus_pin(LuminariumMachineState *m)
+{
+    uint32_t v_rb0_mv = (luminarium_vbus_mv(m) * 3u) / 5u; /* R6=100k, R7=150k */
+    pic18j53_soc_set_pin(&m->soc, 1, 0, v_rb0_mv >= 1500u); /* RB0/INT0 */
+}
+
+static void luminarium_usb_pullup_change(void *opaque, bool pullup_enabled)
+{
+    (void)pullup_enabled;
+    luminarium_update_vbus_pin(opaque);
+}
+
 static uint16_t luminarium_adc_read(void *opaque, uint8_t channel)
 {
     LuminariumMachineState *m = opaque;
@@ -77,6 +104,12 @@ static uint16_t luminarium_adc_read(void *opaque, uint8_t channel)
         }
         /* V_adc = VBAT / 2; raw = V_adc * 4095 / 3300 */
         uint32_t raw = (m->vbat_mv * 4095u + 3300u) / 6600u;
+        return (raw > 4095u) ? 4095u : (uint16_t)raw;
+    }
+    /* AN12 (RB0) = VBUS sense divider (R6=100k top, R7=150k bottom -> 3/5 ratio) */
+    if (channel == 12) {
+        uint32_t v_an12_mv = (luminarium_vbus_mv(m) * 3u) / 5u;
+        uint32_t raw = (v_an12_mv * 4095u + 1650u) / 3300u;
         return (raw > 4095u) ? 4095u : (uint16_t)raw;
     }
     return 0;
@@ -130,7 +163,8 @@ static void handle_ctrl_line(LuminariumMachineState *m, char *line)
     } else if (strncmp(line, "VBUS ", 5) == 0) {
         int lvl = 0;
         if (sscanf(line + 5, "%d", &lvl) == 1) {
-            pic18j53_soc_set_pin(&m->soc, 1, 0, lvl != 0); /* RB0/INT0 */
+            m->vbus_plugged = (lvl != 0);
+            luminarium_update_vbus_pin(m);
             ctrl_reply(m, "OK\n");
         } else {
             ctrl_reply(m, "ERR\n");
@@ -224,6 +258,7 @@ static void luminarium_init(MachineState *machine)
     m->vbat_mv = 4000;
     pic18j53_soc_set_adc(&m->soc, luminarium_adc_read, m);
     pic18j53_soc_set_pin_cb(&m->soc, luminarium_pin_change, m);
+    pic18j53_soc_set_usb_pullup_cb(&m->soc, luminarium_usb_pullup_change, m);
 
     /* Wire -serial 0 to environment control protocol */
     Chardev *chr = serial_hd(0);
@@ -237,7 +272,8 @@ static void luminarium_init(MachineState *machine)
     pic18_usbip_init(&m->usbip, &m->soc, serial_hd(1));
 
     if (m->initial_vbus) {
-        pic18j53_soc_set_pin(&m->soc, 1, 0, true); /* RB0/INT0 = VBUS HIGH */
+        m->vbus_plugged = true;
+        luminarium_update_vbus_pin(m);
     }
 
     if (machine->firmware) {

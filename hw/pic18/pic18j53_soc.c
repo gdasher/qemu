@@ -104,6 +104,7 @@
 #define UCON_USBEN      (1u << 3)
 #define UCON_PKTDIS     (1u << 4)
 #define UCON_SE0        (1u << 5)
+#define UCFG_UPUEN      (1u << 4)
 
 #define BD_BASE_ADDR    0x0D00u
 #define BD_UOWN         0x80u
@@ -269,6 +270,11 @@ static void usb_push_ustat(PIC18J53SocState *s, uint8_t ustat_val)
 bool pic18j53_usb_is_enabled(const PIC18J53SocState *s)
 {
     return (s->ucon & UCON_USBEN) != 0;
+}
+
+bool pic18j53_usb_pullup_enabled(const PIC18J53SocState *s)
+{
+    return ((s->ucon & UCON_USBEN) != 0) && ((s->ucfg & UCFG_UPUEN) != 0);
 }
 
 void pic18j53_usb_bus_reset(PIC18J53SocState *s)
@@ -813,7 +819,12 @@ static void pic18j53_sfr_write(void *opaque, hwaddr offset, uint64_t val64,
     /* USB SIE */
     case REG_UCON: {
         uint8_t prev = s->ucon;
+        bool old_pu = pic18j53_usb_pullup_enabled(s);
         s->ucon = val & ~UCON_SE0;
+        bool new_pu = pic18j53_usb_pullup_enabled(s);
+        if (s->usb_pullup_fn && old_pu != new_pu) {
+            s->usb_pullup_fn(s->usb_pullup_opaque, new_pu);
+        }
         if (s->usb_notify_fn &&
             (((prev ^ s->ucon) & UCON_USBEN) ||
              ((prev & UCON_PKTDIS) && !(s->ucon & UCON_PKTDIS)))) {
@@ -821,7 +832,15 @@ static void pic18j53_sfr_write(void *opaque, hwaddr offset, uint64_t val64,
         }
         break;
     }
-    case REG_UCFG:  s->ucfg = val; break;
+    case REG_UCFG: {
+        bool old_pu = pic18j53_usb_pullup_enabled(s);
+        s->ucfg = val;
+        bool new_pu = pic18j53_usb_pullup_enabled(s);
+        if (s->usb_pullup_fn && old_pu != new_pu) {
+            s->usb_pullup_fn(s->usb_pullup_opaque, new_pu);
+        }
+        break;
+    }
     case REG_UIE:   s->uie  = val; break;
     case REG_UEIR:  s->ueir &= val; break;
     case REG_UEIE:  s->ueie = val; break;
@@ -927,6 +946,12 @@ void pic18j53_soc_set_usb_notify(PIC18J53SocState *s, PIC18J53UsbNotifyFn fn, vo
 {
     s->usb_notify_fn = fn;
     s->usb_notify_opaque = opaque;
+}
+
+void pic18j53_soc_set_usb_pullup_cb(PIC18J53SocState *s, PIC18J53UsbPullupFn fn, void *opaque)
+{
+    s->usb_pullup_fn = fn;
+    s->usb_pullup_opaque = opaque;
 }
 
 /* =========================================================================

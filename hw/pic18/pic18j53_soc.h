@@ -34,6 +34,7 @@ typedef struct PIC18J53I2COps {
 typedef uint16_t (*PIC18J53AdcReadFn)(void *opaque, uint8_t channel);
 typedef void (*PIC18J53PinChangeFn)(void *opaque, uint8_t port, uint8_t pin, bool level);
 typedef void (*PIC18J53UsbNotifyFn)(void *opaque);
+typedef void (*PIC18J53UsbPullupFn)(void *opaque, bool pullup_enabled);
 
 /* USB SIE host transaction results */
 #define PIC18J53_USB_OK     0
@@ -65,6 +66,8 @@ struct PIC18J53SocState {
     void *pin_change_opaque;
     PIC18J53UsbNotifyFn usb_notify_fn;
     void *usb_notify_opaque;
+    PIC18J53UsbPullupFn usb_pullup_fn;
+    void *usb_pullup_opaque;
 
     /* Raw SFR storage for unhandled/storage registers (0xEB0..0xFFF) */
     uint8_t sfr_raw[PIC18J53_SFR_SIZE];
@@ -117,7 +120,9 @@ void pic18j53_soc_set_i2c1(PIC18J53SocState *s, const PIC18J53I2COps *ops, void 
 void pic18j53_soc_set_adc(PIC18J53SocState *s, PIC18J53AdcReadFn fn, void *opaque);
 void pic18j53_soc_set_pin_cb(PIC18J53SocState *s, PIC18J53PinChangeFn fn, void *opaque);
 void pic18j53_soc_set_usb_notify(PIC18J53SocState *s, PIC18J53UsbNotifyFn fn, void *opaque);
+void pic18j53_soc_set_usb_pullup_cb(PIC18J53SocState *s, PIC18J53UsbPullupFn fn, void *opaque);
 bool pic18j53_usb_is_enabled(const PIC18J53SocState *s);
+bool pic18j53_usb_pullup_enabled(const PIC18J53SocState *s);
 
 /** Drive an external input level onto port (0=A,1=B,2=C), pin (0..7). */
 void pic18j53_soc_set_pin(PIC18J53SocState *s, uint8_t port, uint8_t pin, bool level);
