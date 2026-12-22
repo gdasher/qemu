@@ -18,6 +18,7 @@ typedef struct LTR329Model {
     uint32_t base_ch0_1x;
     uint32_t base_ch1_1x;
     bool     new_data;
+    bool     data_invalid;
     bool     present;
 
     /* Locked snapshot during sequential 0x88..0x8B read */

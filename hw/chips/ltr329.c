@@ -41,12 +41,23 @@ void ltr329_model_init(LTR329Model *m)
     m->base_ch1_1x   = 200;
 }
 
+static void ltr329_latch_measurement(LTR329Model *m)
+{
+    uint32_t gm = gain_mult(m->als_contr);
+    uint32_t c0 = m->base_ch0_1x * gm;
+    uint32_t c1 = m->base_ch1_1x * gm;
+    m->new_data     = true;
+    /* Real LTR-329 sets ALS_STATUS bit 7 (DATA_INVALID) on photodiode/ADC saturation
+     * and keeps NEW_DATA + DATA_INVALID latched until 0x8B is read (or SW reset). */
+    m->data_invalid = (c0 > 65535u || c1 > 65535u);
+}
+
 void ltr329_model_set_light(LTR329Model *m, uint32_t ch0_1x, uint32_t ch1_1x)
 {
     m->base_ch0_1x = ch0_1x;
     m->base_ch1_1x = ch1_1x;
     if (m->als_contr & 0x01u) {
-        m->new_data = true;
+        ltr329_latch_measurement(m);
     }
 }
 
@@ -94,9 +105,18 @@ bool ltr329_i2c_send_byte(void *opaque, uint8_t byte)
 
     case I2C_WRITE_DATA:
         if (m->cur_reg == 0x80) {
-            m->als_contr = byte & ~0x02u; /* SW reset auto-clears */
-            if (m->als_contr & 0x01u) {
-                m->new_data = true;
+            if (byte & 0x02u) {
+                /* SW reset clears control, status flags, and measurement rate */
+                m->als_contr     = 0x00;
+                m->als_meas_rate = 0x03;
+                m->new_data      = false;
+                m->data_invalid  = false;
+                m->data_locked   = false;
+            } else {
+                m->als_contr = byte & ~0x02u;
+                if (m->als_contr & 0x01u) {
+                    ltr329_latch_measurement(m);
+                }
             }
         } else if (m->cur_reg == 0x85) {
             m->als_meas_rate = byte;
@@ -143,12 +163,15 @@ uint8_t ltr329_i2c_recv_byte(void *opaque)
         break;
     case 0x8B:
         val = (uint8_t)(m->locked_ch0 >> 8);
-        m->data_locked = false;
-        m->new_data    = false;
+        m->data_locked  = false;
+        m->new_data     = false;
+        m->data_invalid = false;
         m->read_count++;
         break;
     case 0x8C:
-        val = (uint8_t)((m->als_contr & 0x1Cu) << 2) | (m->new_data ? 0x04u : 0x00u);
+        val = (uint8_t)((m->als_contr & 0x1Cu) << 2)
+            | (m->new_data ? 0x04u : 0x00u)
+            | (m->data_invalid ? 0x80u : 0x00u);
         break;
     default:
         val = 0x00;
