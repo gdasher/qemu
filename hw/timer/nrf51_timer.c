@@ -32,7 +32,7 @@ static uint32_t ns_to_ticks(NRF51TimerState *s, int64_t ns)
     return muldiv64(ns, freq, NANOSECONDS_PER_SECOND);
 }
 
-static int64_t ticks_to_ns(NRF51TimerState *s, uint32_t ticks)
+static int64_t ticks_to_ns(NRF51TimerState *s, uint64_t ticks)
 {
     uint32_t freq = TIMER_CLK_FREQ >> s->prescaler;
 
@@ -44,7 +44,7 @@ static uint32_t update_counter(NRF51TimerState *s, int64_t now)
 {
     uint32_t ticks = ns_to_ticks(s, now - s->update_counter_ns);
 
-    s->counter = (s->counter + ticks) % BIT(bitwidths[s->bitmode]);
+    s->counter = ((uint64_t)s->counter + ticks) % BIT_ULL(bitwidths[s->bitmode]);
     /*
      * Only advance the sync time to the timestamp of the last tick,
      * not all the way to 'now', so we don't lose time if we do
@@ -68,7 +68,7 @@ static void rearm_timer(NRF51TimerState *s, int64_t now)
         }
 
         if (s->cc[i] <= s->counter) {
-            delta_ns = ticks_to_ns(s, BIT(bitwidths[s->bitmode]) -
+            delta_ns = ticks_to_ns(s, BIT_ULL(bitwidths[s->bitmode]) -
                                       s->counter + s->cc[i]);
         } else {
             delta_ns = ticks_to_ns(s, s->cc[i] - s->counter);
@@ -99,7 +99,7 @@ static void timer_expire(void *opaque)
 {
     NRF51TimerState *s = NRF51_TIMER(opaque);
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    uint32_t cc_remaining[NRF51_TIMER_REG_COUNT];
+    uint64_t cc_remaining[NRF51_TIMER_REG_COUNT];
     bool should_stop = false;
     uint32_t ticks;
     size_t i;
@@ -108,7 +108,7 @@ static void timer_expire(void *opaque)
         if (s->cc[i] > s->counter) {
             cc_remaining[i] = s->cc[i] - s->counter;
         } else {
-            cc_remaining[i] = BIT(bitwidths[s->bitmode]) -
+            cc_remaining[i] = BIT_ULL(bitwidths[s->bitmode]) -
                               s->counter + s->cc[i];
         }
     }
@@ -116,7 +116,7 @@ static void timer_expire(void *opaque)
     ticks = update_counter(s, now);
 
     for (i = 0; i < NRF51_TIMER_REG_COUNT; i++) {
-        if (cc_remaining[i] <= ticks) {
+        if (ticks > 0 && cc_remaining[i] <= ticks) {
             s->events_compare[i] = 1;
 
             if (s->shorts & BIT(i)) {
@@ -223,7 +223,7 @@ static void nrf51_timer_write(void *opaque, hwaddr offset,
         break;
     case NRF51_TIMER_TASK_COUNT:
         if (value == NRF51_TRIGGER_TASK && s->mode == NRF51_TIMER_COUNTER) {
-            s->counter = (s->counter + 1) % BIT(bitwidths[s->bitmode]);
+            s->counter = ((uint64_t)s->counter + 1) % BIT_ULL(bitwidths[s->bitmode]);
             counter_compare(s);
         }
         break;
@@ -291,7 +291,7 @@ static void nrf51_timer_write(void *opaque, hwaddr offset,
         }
 
         idx = (offset - NRF51_TIMER_REG_CC0) / 4;
-        s->cc[idx] = value % BIT(bitwidths[s->bitmode]);
+        s->cc[idx] = value % BIT_ULL(bitwidths[s->bitmode]);
 
         if (s->running) {
             rearm_timer(s, now);

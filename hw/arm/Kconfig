@@ -679,6 +679,18 @@ config NRF51_SOC
     select ARM_V7M
     select UNIMP
 
+config ACSWITCH_BOARDS
+    bool
+    default y
+    depends on TCG && ARM
+    select NRF52_SOC
+
+config NRF52_SOC
+    bool
+    select NRF51_SOC
+    select ARM_V7M
+    select UNIMP
+
 config EMCRAFT_SF2
     bool
     default y
