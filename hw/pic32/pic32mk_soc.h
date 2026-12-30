@@ -24,6 +24,7 @@
 
 #define TYPE_PIC32MK_SOC "pic32mk-soc"
 #define TYPE_PIC32MK1024GPK100_SOC "pic32mk1024gpk100-soc"
+#define TYPE_PIC32MK0512GPG048_SOC "pic32mk0512gpg048-soc"
 OBJECT_DECLARE_TYPE(PIC32MKSocState, PIC32MKSocClass, PIC32MK_SOC)
 
 /*
@@ -45,6 +46,7 @@ OBJECT_DECLARE_TYPE(PIC32MKSocState, PIC32MKSocClass, PIC32MK_SOC)
 #define PIC32_EVIC_BASE       0x1F810000
 #define PIC32_TIMER1_BASE     0x1F820000
 #define PIC32_SPI1_BASE       0x1F827000
+#define PIC32_SPI2_BASE       0x1F827200
 #define PIC32_SPI3_BASE       0x1F847400
 #define PIC32_SPI4_BASE       0x1F847600
 #define PIC32_SPI5_BASE       0x1F847800
@@ -64,7 +66,7 @@ OBJECT_DECLARE_TYPE(PIC32MKSocState, PIC32MKSocClass, PIC32MK_SOC)
  * 3) -- and they are not adjacent, so they are placed one at a time rather
  * than as a run.
  */
-#define PIC32_NUM_SPIS 4
+#define PIC32_NUM_SPIS 5
 
 /* Timers 1 to 3, 0x200 apart, starting at Timer1. */
 #define PIC32_NUM_TIMERS 3
@@ -100,6 +102,8 @@ struct PIC32MKSocClass {
 
 /* Whether the configuration words leave the watchdog running. */
 void pic32mk_soc_set_watchdog(PIC32MKSocState *s, bool enabled);
+/* Override the core SYSCLK (and recompute PBCLK2 from PB2DIV). */
+void pic32mk_soc_set_sysclk(PIC32MKSocState *s, uint64_t hz);
 
 struct PIC32MKSocState {
     SysBusDevice parent_obj;
@@ -125,6 +129,8 @@ struct PIC32MKSocState {
 
     /* Watched by each block's register fabric; kept current from PMD1-7. */
     bool pmd_gate[PIC32_PMD_GATE_COUNT];
+    /* When true (Unified TX), serial 0 attaches to SPI1 slave and SPI2 is bus-timed. */
+    bool spi1_slave;
 };
 
 #endif /* HW_PIC32_PIC32MK_SOC_H */

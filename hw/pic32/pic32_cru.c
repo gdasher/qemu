@@ -374,6 +374,9 @@ static void pic32_cru_osc_write(void *opaque, hwaddr addr, uint32_t value)
             /* Peripheral bus 1 cannot be turned off; ON ignores a zero. */
             s->pbdiv[0] |= PBDIV_ON;
         }
+        if (addr == R_PB1DIV + 0x10) {
+            pic32_cru_cfg_changed(s);
+        }
         break;
     case R_SLEWCON:
         s->slewcon = value;

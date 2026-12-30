@@ -45,6 +45,8 @@ void pic32_pps_set_locked(PIC32PpsState *s, bool locked);
  */
 #define PIC32_PPS_OUT(off) (((off) - 0x1400) / 4)
 #define PIC32_PPS_OUT_RPA14 PIC32_PPS_OUT(0x1638)
+#define PIC32_PPS_OUT_RPB5  PIC32_PPS_OUT(0x1654)
+#define PIC32_PPS_OUT_RPB6  PIC32_PPS_OUT(0x1658)
 
 /*
  * RPnR values, from the output pin selection table. A value means different

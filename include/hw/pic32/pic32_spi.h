@@ -12,6 +12,7 @@
 #include "qom/object.h"
 #include "qemu/timer.h"
 #include "hw/core/clock.h"
+#include "chardev/char-fe.h"
 
 #define TYPE_PIC32_SPI "pic32-spi"
 OBJECT_DECLARE_SIMPLE_TYPE(PIC32SpiState, PIC32_SPI)
@@ -31,6 +32,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(PIC32SpiState, PIC32_SPI)
  * LED strip on the other end of the pin -- can be driven from a transfer.
  */
 #define PIC32_SPI_SDO_GPIO "sdo"
+#define PIC32_SPI_SS_IN_GPIO "ss-in"
 enum {
     PIC32_SPI_IRQ_FAULT,
     PIC32_SPI_IRQ_RX,
@@ -64,6 +66,12 @@ struct PIC32SpiState {
     bool serial_out;
     /* Words reach the bus at the end of their wire time, not on the write. */
     bool bus_timed;
+    /* Client/slave mode host stream & chip-select pin. */
+    CharFrontend chr;
+    bool ss_in;
+    /* Optional master-mode transfer hook (for PPS / SPI-mode checks). */
+    uint32_t (*tx_hook)(void *opaque, uint32_t con, uint32_t word, bool *drop);
+    void *tx_hook_opaque;
     Clock *pbclk;
     QEMUTimer *shift;
     uint32_t shift_reg;
@@ -78,5 +86,10 @@ struct PIC32SpiState {
 
     qemu_irq irq[PIC32_SPI_IRQS];
 };
+
+void pic32_spi_set_tx_hook(PIC32SpiState *s,
+                           uint32_t (*fn)(void *opaque, uint32_t con,
+                                          uint32_t word, bool *drop),
+                           void *opaque);
 
 #endif /* HW_PIC32_PIC32_SPI_H */

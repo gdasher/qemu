@@ -45,6 +45,7 @@
 #include "qemu/log.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/pic32/pic32_regs.h"
 #include "hw/pic32/pic32_spi.h"
 #include "migration/vmstate.h"
@@ -64,6 +65,7 @@ enum {
 #define CON_STXISEL(con) (((con) >> 2) & 3u)
 #define CON_MSTEN   (1u << 5)
 #define CON_CKP     (1u << 6)
+#define CON_SSEN    (1u << 7)
 #define CON_CKE     (1u << 8)
 #define CON_MODE16  (1u << 10)
 #define CON_MODE32  (1u << 11)
@@ -122,8 +124,31 @@ static unsigned pic32_spi_fifo_depth(PIC32SpiState *s)
 static uint32_t pic32_spi_stat(PIC32SpiState *s)
 {
     bool enhbuf = s->con & CON_ENHBUF;
+    bool master = s->con & CON_MSTEN;
     unsigned depth = pic32_spi_fifo_depth(s);
-    uint32_t stat = s->stat & STAT_SPIROV;
+    uint32_t stat = s->stat & (STAT_SPIROV | STAT_SPITUR);
+
+    if (!master) {
+        if (!s->tx_count) {
+            stat |= STAT_SPITBE;
+        }
+        if (s->tx_count == depth) {
+            stat |= STAT_SPITBF;
+        }
+        if (enhbuf) {
+            stat |= (s->tx_count & STAT_ELM_MASK) << STAT_TXBUFELM_SHIFT;
+            if (s->rx_count == depth) {
+                stat |= STAT_SPIRBF;
+            }
+            if (!s->rx_count) {
+                stat |= STAT_SPIRBE;
+            }
+            stat |= (s->rx_count & STAT_ELM_MASK) << STAT_RXBUFELM_SHIFT;
+        } else if (s->rx_count) {
+            stat |= STAT_SPIRBF;
+        }
+        return stat;
+    }
 
     if (s->serial_out || s->bus_timed) {
         if (!s->tx_count) {
@@ -252,10 +277,19 @@ static void pic32_spi_exchange(PIC32SpiState *s, uint32_t value)
 {
     unsigned width = pic32_spi_width(s);
     uint32_t in = 0;
+    bool drop = false;
     unsigned i;
 
+    if (s->tx_hook) {
+        value = s->tx_hook(s->tx_hook_opaque, s->con, value, &drop);
+    }
+
     for (i = width; i; i -= 8) {
-        in = (in << 8) | ssi_transfer(s->ssi, (value >> (i - 8)) & 0xFF);
+        if (drop) {
+            in = (in << 8) | 0xFF;
+        } else {
+            in = (in << 8) | ssi_transfer(s->ssi, (value >> (i - 8)) & 0xFF);
+        }
     }
 
     if (s->rx_count == pic32_spi_fifo_depth(s)) {
@@ -267,6 +301,76 @@ static void pic32_spi_exchange(PIC32SpiState *s, uint32_t value)
         return;
     }
     s->rx[s->rx_count++] = in;
+}
+
+void pic32_spi_set_tx_hook(PIC32SpiState *s,
+                           uint32_t (*fn)(void *opaque, uint32_t con,
+                                          uint32_t word, bool *drop),
+                           void *opaque)
+{
+    s->tx_hook = fn;
+    s->tx_hook_opaque = opaque;
+}
+
+static void pic32_spi_accept_input(PIC32SpiState *s)
+{
+    if (qemu_chr_fe_backend_connected(&s->chr) &&
+        (s->con & CON_ON) && !(s->con & CON_MSTEN) &&
+        s->rx_count < pic32_spi_fifo_depth(s)) {
+        qemu_chr_fe_accept_input(&s->chr);
+    }
+}
+
+static int pic32_spi_chr_can_receive(void *opaque)
+{
+    PIC32SpiState *s = opaque;
+
+    if (!(s->con & CON_ON) || (s->con & CON_MSTEN)) {
+        return 0;
+    }
+    return pic32_spi_fifo_depth(s) - s->rx_count;
+}
+
+static void pic32_spi_chr_receive(void *opaque, const uint8_t *buf, int size)
+{
+    PIC32SpiState *s = opaque;
+
+    for (int i = 0; i < size; i++) {
+        uint8_t resp = 0xFF;
+
+        if (!(s->con & CON_ON) || (s->con & CON_MSTEN)) {
+            continue;
+        }
+        if ((s->con & CON_SSEN) && s->ss_in) {
+            if (qemu_chr_fe_backend_connected(&s->chr)) {
+                qemu_chr_fe_write_all(&s->chr, &resp, 1);
+            }
+            continue;
+        }
+        if (s->tx_count > 0) {
+            resp = (uint8_t)s->tx[0];
+            memmove(s->tx, s->tx + 1, --s->tx_count * sizeof(s->tx[0]));
+        } else {
+            resp = 0x00;
+            s->stat |= STAT_SPITUR;
+        }
+        if (s->rx_count < pic32_spi_fifo_depth(s)) {
+            s->rx[s->rx_count++] = buf[i];
+        } else {
+            s->stat |= STAT_SPIROV;
+        }
+        if (qemu_chr_fe_backend_connected(&s->chr)) {
+            qemu_chr_fe_write_all(&s->chr, &resp, 1);
+        }
+    }
+    pic32_spi_update_irq(s);
+}
+
+static void pic32_spi_set_ss_in(void *opaque, int line, int level)
+{
+    PIC32SpiState *s = opaque;
+
+    s->ss_in = level != 0;
 }
 
 /*
@@ -390,6 +494,7 @@ static uint32_t pic32_spi_read(void *opaque, hwaddr addr)
         value = s->rx[0];
         memmove(s->rx, s->rx + 1, --s->rx_count * sizeof(s->rx[0]));
         pic32_spi_update_irq(s);
+        pic32_spi_accept_input(s);
         return value;
     case R_BRG:
         return s->brg;
@@ -422,7 +527,7 @@ static void pic32_spi_write(void *opaque, hwaddr addr, uint32_t value)
             s->rx_count = 0;
             s->stat = 0;
         } else {
-            if (!(value & CON_MSTEN)) {
+            if (!(value & CON_MSTEN) && !qemu_chr_fe_backend_connected(&s->chr)) {
                 qemu_log_mask(LOG_UNIMP,
                               "pic32-spi: client mode is not modelled\n");
             }
@@ -436,6 +541,7 @@ static void pic32_spi_write(void *opaque, hwaddr addr, uint32_t value)
             }
         }
         pic32_spi_update_irq(s);
+        pic32_spi_accept_input(s);
         break;
     case R_STAT:
         s->stat = value & STAT_WMASK;
@@ -445,6 +551,13 @@ static void pic32_spi_write(void *opaque, hwaddr addr, uint32_t value)
         if (!(s->con & CON_ON)) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "pic32-spi: write to SPIxBUF with the module off\n");
+            break;
+        }
+        if (!(s->con & CON_MSTEN)) {
+            if (s->tx_count < pic32_spi_fifo_depth(s)) {
+                s->tx[s->tx_count++] = value & 0xFFu;
+            }
+            pic32_spi_update_irq(s);
             break;
         }
         pic32_spi_transfer(s, value);
@@ -506,9 +619,16 @@ static void pic32_spi_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
     qdev_init_gpio_out_named(dev, s->irq, PIC32_SPI_IRQ_GPIO, PIC32_SPI_IRQS);
     qdev_init_gpio_out_named(dev, &s->sdo, PIC32_SPI_SDO_GPIO, 1);
+    qdev_init_gpio_in_named(dev, pic32_spi_set_ss_in, PIC32_SPI_SS_IN_GPIO, 1);
+    if (qemu_chr_fe_backend_connected(&s->chr)) {
+        qemu_chr_fe_set_handlers(&s->chr, pic32_spi_chr_can_receive,
+                                 pic32_spi_chr_receive, NULL, NULL,
+                                 s, NULL, true);
+    }
 }
 
 static const Property pic32_spi_properties[] = {
+    DEFINE_PROP_CHR("chardev", PIC32SpiState, chr),
     /*
      * Set for a controller whose SDO goes to a port pin rather than to a
      * device on the bus. It changes what a write to SPIxBUF means: the word

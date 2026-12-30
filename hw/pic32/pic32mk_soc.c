@@ -47,6 +47,22 @@ void pic32mk_soc_set_watchdog(PIC32MKSocState *s, bool enabled)
     qdev_prop_set_bit(DEVICE(&s->wdt), "enabled", enabled);
 }
 
+static void pic32mk_soc_update_pbclk(PIC32MKSocState *s)
+{
+    uint64_t sys_hz = clock_get_hz(s->sysclk);
+    unsigned div = (s->cru.pbdiv[1] & 0x7Fu) + 1u;
+
+    if (sys_hz && (s->cru.pbdiv[1] & (1u << 15))) {
+        clock_update_hz(s->pbclk, sys_hz / div);
+    }
+}
+
+void pic32mk_soc_set_sysclk(PIC32MKSocState *s, uint64_t hz)
+{
+    clock_update_hz(s->sysclk, hz);
+    pic32mk_soc_update_pbclk(s);
+}
+
 /* A held line into the interrupt controller, for a source that drives one. */
 static qemu_irq pic32_soc_irq_level(PIC32MKSocState *s, unsigned source)
 {
@@ -82,10 +98,11 @@ static void pic32mk_soc_cfg_changed(void *opaque)
     s->pmd_gate[PIC32_PMD_GATE_DMAC] = (s->cru.pmd[6] >> 4) & 1;
 
     pic32_pps_set_locked(&s->pps, s->cru.cfgcon & PIC32_CFGCON_IOLOCK);
+    pic32mk_soc_update_pbclk(s);
 }
 
 /* Which controller each entry of the spi[] array is. */
-static const unsigned pic32_spi_numbers[PIC32_NUM_SPIS] = { 1, 3, 4, 5 };
+static const unsigned pic32_spi_numbers[PIC32_NUM_SPIS] = { 1, 2, 3, 4, 5 };
 
 unsigned pic32_spi_number(unsigned index)
 {
@@ -232,7 +249,9 @@ static void pic32mk_soc_realize(DeviceState *dev, Error **errp)
                                           PIC32_IRQ_UART2_FAULT };
         unsigned line;
 
-        qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev", serial_hd(i));
+        if (!s->spi1_slave) {
+            qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev", serial_hd(i));
+        }
         if (!sysbus_realize(SYS_BUS_DEVICE(&s->uart[i]), errp)) {
             return;
         }
@@ -245,9 +264,11 @@ static void pic32mk_soc_realize(DeviceState *dev, Error **errp)
     }
 
     for (i = 0; i < PIC32_NUM_SPIS; i++) {
-        static const hwaddr base[] = { PIC32_SPI1_BASE, PIC32_SPI3_BASE,
-                                       PIC32_SPI4_BASE, PIC32_SPI5_BASE };
+        static const hwaddr base[] = { PIC32_SPI1_BASE, PIC32_SPI2_BASE,
+                                       PIC32_SPI3_BASE, PIC32_SPI4_BASE,
+                                       PIC32_SPI5_BASE };
         static const unsigned first[] = { PIC32_IRQ_SPI1_FAULT,
+                                          PIC32_IRQ_SPI2_FAULT,
                                           PIC32_IRQ_SPI3_FAULT,
                                           PIC32_IRQ_SPI4_FAULT,
                                           PIC32_IRQ_SPI5_FAULT };
@@ -263,8 +284,12 @@ static void pic32mk_soc_realize(DeviceState *dev, Error **errp)
         if (pic32_spi_number(i) == 4 || pic32_spi_number(i) == 5) {
             qdev_prop_set_bit(DEVICE(&s->spi[i]), "serial-out", true);
         }
-        if (pic32_spi_number(i) == 3) {
+        if (pic32_spi_number(i) == 3 ||
+            (s->spi1_slave && pic32_spi_number(i) == 2)) {
             qdev_prop_set_bit(DEVICE(&s->spi[i]), "bus-timed", true);
+        }
+        if (s->spi1_slave && pic32_spi_number(i) == 1) {
+            qdev_prop_set_chr(DEVICE(&s->spi[i]), "chardev", serial_hd(0));
         }
         qdev_connect_clock_in(DEVICE(&s->spi[i]), "pbclk", s->pbclk);
         if (!sysbus_realize(SYS_BUS_DEVICE(&s->spi[i]), errp)) {
@@ -379,12 +404,17 @@ static void pic32mk_soc_realize(DeviceState *dev, Error **errp)
     pic32_cru_set_cfg_notify(&s->cru, pic32mk_soc_cfg_changed, s);
 }
 
+static const Property pic32mk_soc_properties[] = {
+    DEFINE_PROP_BOOL("spi1-slave", PIC32MKSocState, spi1_slave, false),
+};
+
 static void pic32mk_soc_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = pic32mk_soc_realize;
     dc->user_creatable = false;
+    device_class_set_props(dc, pic32mk_soc_properties);
 }
 
 static void pic32mk1024gpk100_soc_class_init(ObjectClass *oc, const void *data)
@@ -408,6 +438,25 @@ static void pic32mk1024gpk100_soc_class_init(ObjectClass *oc, const void *data)
     sc->devid = 0x38B0D053;
 }
 
+static void pic32mk0512gpg048_soc_class_init(ObjectClass *oc, const void *data)
+{
+    PIC32MKSocClass *sc = PIC32MK_SOC_CLASS(oc);
+
+    sc->cpu_type = MIPS_CPU_TYPE_NAME("microAptiv-MCU");
+    /*
+     * 24 MHz EC XO through the system PLL as Unified TX configures it:
+     * IDIV 3, MULT 57, ODIV 8 -> 57.000 MHz (or ODIV 4 -> 114.000 MHz).
+     * PBCLK2 resets to /2; firmware sets PB2DIV = /1 in UnifiedHw_Init().
+     */
+    sc->sysclk_hz = 57 * 1000 * 1000;
+    sc->pbclk_div = 2;
+    sc->ram_size = 128 * KiB;
+    sc->flash_size = 512 * KiB;
+    sc->boot_flash_size = 20 * KiB;
+    /* PIC32MK0512GPG048 device ID placeholder (family 0x07B0xxxx). */
+    sc->devid = 0x07B00053;
+}
+
 static const TypeInfo pic32mk_soc_types[] = {
     {
         .name = TYPE_PIC32MK_SOC,
@@ -422,6 +471,11 @@ static const TypeInfo pic32mk_soc_types[] = {
         .name = TYPE_PIC32MK1024GPK100_SOC,
         .parent = TYPE_PIC32MK_SOC,
         .class_init = pic32mk1024gpk100_soc_class_init,
+    },
+    {
+        .name = TYPE_PIC32MK0512GPG048_SOC,
+        .parent = TYPE_PIC32MK_SOC,
+        .class_init = pic32mk0512gpg048_soc_class_init,
     },
 };
 

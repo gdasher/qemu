@@ -16,6 +16,9 @@ config PIC32_DEVBOARD
     select LED_DEMUX
     select WS2812
     select WS2812_PANEL
+    select ADF4002
+    select AD9834
+    select MCP4822
     select FM_TRANSMITTER
     select FM_LINK
     select SD
